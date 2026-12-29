@@ -1,326 +1,303 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import BrushViewport, { TapTarget } from "@/components/BrushViewport";
-import {
-  ChunkData,
-  blockKey,
-  buildSeedStarterChunk,
-  checkHealth,
-  chunkKey,
-  exportMCFunction,
-  extractNeighborFaces,
-  predictChunk,
-} from "@/lib/brushApi";
+import React, { useCallback, useEffect, useState } from "react";
+import VoxelEditor, { VoxelBlock } from "@/components/VoxelEditor";
 
-const DEFAULT_API = process.env.NEXT_PUBLIC_API_URL || "";
+const ROLES = [
+  { id: 0, label: "Base", icon: "🏠" },
+  { id: 1, label: "Floor", icon: "🧱" },
+  { id: 2, label: "Roof", icon: "🔺" },
+  { id: 3, label: "Balcony", icon: "🌿" },
+  { id: 4, label: "Stairs", icon: "🪜" },
+  { id: 5, label: "Ext", icon: "➕" },
+];
+
+const STYLES = [
+  { id: 0, label: "Spruce" },
+  { id: 1, label: "Oak" },
+  { id: 2, label: "Dark Oak" },
+  { id: 3, label: "Stone" },
+  { id: 4, label: "Modern" },
+  { id: 5, label: "Birch" },
+  { id: 6, label: "Brick" },
+  { id: 7, label: "Auto" },
+];
+
+// Built-in showcase cottage so users see real textures, pitched stair roof, doors, panes & lanterns immediately
+function buildDemoHouse(): VoxelBlock[] {
+  const b: VoxelBlock[] = [];
+  const put = (x: number, y: number, z: number, id: string) => b.push({ x, y, z, id });
+
+  // Stone brick foundation + spruce walls
+  for (let x = 0; x < 8; x++) {
+    for (let z = 0; z < 8; z++) {
+      put(x, 0, z, "minecraft:stone_bricks");
+      const edgeX = x === 0 || x === 7;
+      const edgeZ = z === 0 || z === 7;
+      if (edgeX || edgeZ) {
+        const corner = edgeX && edgeZ;
+        for (let y = 1; y <= 4; y++) {
+          if (corner) {
+            put(x, y, z, "minecraft:spruce_log");
+          } else if (z === 7 && x === 3 && (y === 1 || y === 2)) {
+            put(x, y, z, "minecraft:spruce_door[facing=south]");
+          } else if (y === 2 && ((edgeX && (z === 2 || z === 5)) || (edgeZ && (x === 2 || x === 5)))) {
+            put(x, y, z, edgeX ? "minecraft:glass_pane[facing=east]" : "minecraft:glass_pane[facing=north]");
+          } else if (y === 1) {
+            put(x, y, z, "minecraft:cobblestone");
+          } else {
+            put(x, y, z, "minecraft:oak_planks");
+          }
+        }
+      }
+      // Floor ceiling
+      if (x >= 1 && x <= 6 && z >= 1 && z <= 6) {
+        put(x, 4, z, "minecraft:spruce_planks");
+      }
+    }
+  }
+
+  // Porch overhang slabs & lanterns
+  for (let x = 2; x <= 4; x++) {
+    put(x, 3, 8, "minecraft:spruce_slab[type=bottom]");
+  }
+  put(2, 2, 8, "minecraft:lantern[hanging=true]");
+  put(4, 2, 8, "minecraft:lantern[hanging=true]");
+  put(3, 0, 8, "minecraft:stone_brick_stairs[facing=north,half=bottom]");
+
+  // Balcony fences
+  for (let x = 1; x <= 6; x++) {
+    put(x, 5, 7, "minecraft:spruce_fence");
+  }
+
+  // Real pitched stair roof
+  for (let z = 0; z < 8; z++) {
+    for (let step = 0; step < 4; step++) {
+      const y = 5 + step;
+      put(step, y, z, "minecraft:spruce_stairs[facing=east,half=bottom]");
+      put(7 - step, y, z, "minecraft:spruce_stairs[facing=west,half=bottom]");
+    }
+  }
+  // Gable ends
+  for (let y = 5; y <= 7; y++) {
+    for (let x = y - 4; x <= 11 - y; x++) {
+      if (y === 6 && (x === 3 || x === 4)) {
+        put(x, y, 0, "minecraft:glass_pane[facing=north]");
+        put(x, y, 7, "minecraft:glass_pane[facing=south]");
+      } else {
+        put(x, y, 0, "minecraft:oak_planks");
+        put(x, y, 7, "minecraft:oak_planks");
+      }
+    }
+  }
+
+  return b;
+}
 
 export default function HomePage() {
-  const [chunks, setChunks] = useState<Map<string, ChunkData>>(() => new Map());
-  const [history, setHistory] = useState<Map<string, ChunkData>[]>([]);
-  const [toolMode, setToolMode] = useState<"build" | "erase">("build");
-  const [serverUrl, setServerUrl] = useState(DEFAULT_API);
-  const [status, setStatus] = useState<"idle" | "ok" | "err">("idle");
-  const [statusMsg, setStatusMsg] = useState("Paste Kaggle URL");
-  const [solidThresh, setSolidThresh] = useState(0.48);
-  const [temperature, setTemperature] = useState(0.9);
-  const [busy, setBusy] = useState(false);
-  const [showSettings, setShowSettings] = useState(false);
-  const [toast, setToast] = useState<string | null>(null);
-  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [blocks, setBlocks] = useState<VoxelBlock[]>([]);
+  const [history, setHistory] = useState<VoxelBlock[][]>([]);
+  const [serverUrl, setServerUrl] = useState("");
+  const [roleId, setRoleId] = useState(0);
+  const [styleId, setStyleId] = useState(0);
+  const [brushMode, setBrushMode] = useState<"build" | "erase">("build");
+  const [status, setStatus] = useState("Ready — click grass to build");
+  const [loading, setLoading] = useState(false);
 
-  const showToast = (msg: string) => {
-    setToast(msg);
-    if (toastTimer.current) clearTimeout(toastTimer.current);
-    toastTimer.current = setTimeout(() => setToast(null), 2600);
-  };
-
-  // Load saved server URL from localStorage
   useEffect(() => {
-    try {
-      const saved = localStorage.getItem("mc_brush_server_url");
-      if (saved) {
-        setServerUrl(saved);
-        void testConnection(saved);
-      } else if (DEFAULT_API) {
-        void testConnection(DEFAULT_API);
-      }
-    } catch {
-      // ignore storage errors
-    }
+    const saved = localStorage.getItem("mc_brush_server");
+    if (saved) setServerUrl(saved);
+    setBlocks(buildDemoHouse());
   }, []);
 
-  const testConnection = async (urlToTest: string) => {
-    const clean = urlToTest.trim().replace(/\/$/, "");
-    if (!clean) {
-      setStatus("idle");
-      setStatusMsg("Paste Kaggle URL");
-      return;
-    }
-    setStatusMsg("Checking...");
-    const res = await checkHealth(clean);
-    if (res.ok) {
-      setStatus("ok");
-      setStatusMsg(`Live (${res.vocabSize ?? "?"} blocks)`);
-      try { localStorage.setItem("mc_brush_server_url", clean); } catch {}
-      showToast("Connected to Kaggle AI server!");
-    } else {
-      setStatus("err");
-      setStatusMsg(res.error || "Offline");
-    }
+  const saveServer = (val: string) => {
+    setServerUrl(val);
+    localStorage.setItem("mc_brush_server", val.trim());
   };
 
-  const cloneMap = (m: Map<string, ChunkData>) => {
-    const copy = new Map<string, ChunkData>();
-    m.forEach((v, k) => copy.set(k, { cx: v.cx, cy: v.cy, cz: v.cz, blocks: new Map(v.blocks) }));
-    return copy;
-  };
+  const handleChunkClick = useCallback(
+    async (cx: number, cy: number, cz: number) => {
+      if (loading) return;
 
-  const handleTap = async (target: TapTarget) => {
-    if (target.erase) {
-      setHistory((h) => [...h.slice(-24), cloneMap(chunks)]);
-      const next = cloneMap(chunks);
-      next.delete(chunkKey(target.cx, target.cy, target.cz));
-      setChunks(next);
-      showToast("Removed chunk");
-      return;
-    }
+      if (brushMode === "erase") {
+        setHistory((h) => [...h, blocks]);
+        const next = blocks.filter(
+          (b) =>
+            Math.floor(b.x / 8) !== cx ||
+            Math.floor(b.y / 8) !== cy ||
+            Math.floor(b.z / 8) !== cz
+        );
+        setBlocks(next);
+        setStatus(`Cleared chunk (${cx}, ${cy}, ${cz})`);
+        return;
+      }
 
-    if (!serverUrl.trim()) {
-      setShowSettings(true);
-      showToast("Paste your Kaggle trycloudflare.com URL first");
-      return;
-    }
+      if (!serverUrl.trim()) {
+        setStatus("Add your Kaggle tunnel URL above (or use Demo House)");
+        return;
+      }
 
-    setBusy(true);
-    try {
-      const neighbors = extractNeighborFaces(chunks, target.cx, target.cy, target.cz);
-      const t0 = performance.now();
-      const blocks = await predictChunk(serverUrl, neighbors, solidThresh, temperature);
-      const ms = Math.round(performance.now() - t0);
+      setLoading(true);
+      setStatus(`Generating ${ROLES[roleId].label} at (${cx}, ${cy}, ${cz})...`);
 
-      const newBlocks = new Map<string, string>();
-      blocks.forEach((b) => newBlocks.set(blockKey(b.x, b.y, b.z), b.id));
+      try {
+        const cleanUrl = serverUrl.trim().replace(/\/+$/, "");
+        const res = await fetch(`${cleanUrl}/generate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chunk_x: cx,
+            chunk_y: cy,
+            chunk_z: cz,
+            role_id: roleId,
+            style_id: styleId,
+            existing_blocks: blocks,
+          }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        const added: VoxelBlock[] = data.blocks ?? [];
+        setHistory((h) => [...h, blocks]);
+        setBlocks((prev) => {
+          const map = new Map<string, VoxelBlock>();
+          for (const p of prev) map.set(`${p.x},${p.y},${p.z}`, p);
+          for (const a of added) map.set(`${a.x},${a.y},${a.z}`, a);
+          return Array.from(map.values());
+        });
+        setStatus(`Placed ${added.length} blocks (${ROLES[roleId].label})`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : "Failed to fetch";
+        setStatus(`Error: ${msg}`);
+      } finally {
+        setLoading(false);
+      }
+    },
+    [blocks, brushMode, loading, roleId, serverUrl, styleId]
+  );
 
-      setHistory((h) => [...h.slice(-24), cloneMap(chunks)]);
-      const next = cloneMap(chunks);
-      next.set(chunkKey(target.cx, target.cy, target.cz), {
-        cx: target.cx, cy: target.cy, cz: target.cz, blocks: newBlocks,
-      });
-      setChunks(next);
-
-      const modeLabel = neighbors.down
-        ? "Top floor"
-        : (neighbors.west || neighbors.east || neighbors.north || neighbors.south)
-          ? "Side wing"
-          : "New base";
-      showToast(`${modeLabel}: ${blocks.length} blocks (${ms} ms)`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Prediction failed");
-      setStatus("err");
-      setStatusMsg("Disconnected");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSeedBase = () => {
-    setHistory((h) => [...h.slice(-24), cloneMap(chunks)]);
-    const next = cloneMap(chunks);
-    next.set(chunkKey(1, 0, 2), buildSeedStarterChunk(1, 0, 2));
-    setChunks(next);
-    showToast("Seeded starter house — now tap beside or on top with AI!");
-  };
-
-  const handleExport = () => {
-    const lines = exportMCFunction(chunks);
-    if (!lines.length) {
-      showToast("Nothing to export yet");
-      return;
-    }
-    const blob = new Blob([lines.join("\n")], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
+  const exportMcFunction = () => {
+    const lines = blocks.map((b) => `setblock ~${b.x} ~${b.y} ~${b.z} ${b.id}`);
+    const blob = new Blob([lines.join("\n")], { type: "text/plain" });
     const a = document.createElement("a");
-    a.href = url;
-    a.download = "mc_brush_ai_build.mcfunction";
+    a.href = URL.createObjectURL(blob);
+    a.download = "mc_brush_v3.mcfunction";
     a.click();
-    URL.revokeObjectURL(url);
-    showToast(`Exported ${lines.length} setblock commands`);
   };
-
-  let totalBlocks = 0;
-  chunks.forEach((c) => { totalBlocks += c.blocks.size; });
 
   return (
-    <main className="relative w-full h-full overflow-hidden">
-      <BrushViewport chunks={chunks} toolMode={toolMode} busy={busy} onTap={handleTap} />
+    <main className="relative w-screen h-screen overflow-hidden bg-sky-200 font-sans">
+      <VoxelEditor
+        blocks={blocks}
+        brushMode={brushMode}
+        onChunkClick={handleChunkClick}
+      />
 
-      {/* Top Header */}
-      <header className="fixed top-3 left-3 right-3 flex items-center justify-between gap-2 z-20 pointer-events-none">
-        <div className="glass rounded-2xl px-3 py-2 flex items-center gap-2 pointer-events-auto shadow-lg">
-          <div className="w-8 h-8 rounded-xl bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center text-emerald-300 font-bold text-xs">
-            8×8
-          </div>
-          <div className="leading-tight">
-            <div className="text-xs font-semibold text-white">MC Brush AI</div>
-            <button
-              type="button"
-              onClick={() => setShowSettings((s) => !s)}
-              className="flex items-center gap-1.5 text-[11px] text-slate-300 hover:text-white"
-            >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  status === "ok" ? "bg-emerald-400" : status === "err" ? "bg-rose-400" : "bg-amber-400"
-                }`}
-              />
-              <span>{statusMsg}</span>
-            </button>
-          </div>
+      {/* Top Server & Action Bar */}
+      <div className="absolute top-3 left-3 right-3 flex flex-wrap items-center gap-2 pointer-events-none">
+        <div className="pointer-events-auto flex items-center gap-2 rounded-xl bg-slate-900/80 backdrop-blur px-3 py-2 text-white shadow-lg border border-white/10">
+          <span className="font-bold tracking-tight text-emerald-400">MC-Brush v3</span>
+          <input
+            type="text"
+            value={serverUrl}
+            onChange={(e) => saveServer(e.target.value)}
+            placeholder="https://...trycloudflare.com"
+            className="w-44 sm:w-64 rounded-lg bg-slate-800 px-2.5 py-1 text-xs text-white placeholder-slate-400 outline-none focus:ring-2 focus:ring-emerald-400"
+          />
         </div>
 
-        <div className="glass rounded-2xl px-3 py-2 flex items-center gap-3 text-xs pointer-events-auto shadow-lg">
-          <div className="text-center">
-            <div className="text-[10px] uppercase text-slate-400">Chunks</div>
-            <div className="font-semibold text-white tabular-nums">{chunks.size}</div>
-          </div>
-          <div className="w-px h-5 bg-slate-700" />
-          <div className="text-center">
-            <div className="text-[10px] uppercase text-slate-400">Blocks</div>
-            <div className="font-semibold text-emerald-300 tabular-nums">{totalBlocks.toLocaleString()}</div>
-          </div>
+        <div className="pointer-events-auto flex items-center gap-1.5 rounded-xl bg-slate-900/80 backdrop-blur px-2 py-1.5 text-xs text-white shadow-lg border border-white/10">
           <button
-            type="button"
-            onClick={() => setShowSettings((s) => !s)}
-            className="ml-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium"
-          >
-            Server
-          </button>
-        </div>
-      </header>
-
-      {/* Server Settings Drawer */}
-      {showSettings && (
-        <div className="fixed top-20 left-3 right-3 sm:left-auto sm:w-96 glass rounded-2xl p-4 z-30 shadow-2xl space-y-3">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-white">Kaggle AI Server Settings</span>
-            <button type="button" onClick={() => setShowSettings(false)} className="text-slate-400 hover:text-white text-sm">✕</button>
-          </div>
-          <div className="flex gap-2">
-            <input
-              type="url"
-              value={serverUrl}
-              onChange={(e) => setServerUrl(e.target.value)}
-              placeholder="https://xxxx.trycloudflare.com"
-              className="flex-1 rounded-xl bg-slate-950/80 border border-slate-700 px-3 py-2 text-xs text-white focus:outline-none focus:border-emerald-400"
-            />
-            <button
-              type="button"
-              onClick={() => void testConnection(serverUrl)}
-              className="px-3 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-semibold"
-            >
-              Connect
-            </button>
-          </div>
-          <div className="space-y-1">
-            <div className="flex justify-between text-[11px] text-slate-300">
-              <span>Solid Threshold</span>
-              <span className="tabular-nums">{solidThresh.toFixed(2)}</span>
-            </div>
-            <input
-              type="range" min="0.25" max="0.75" step="0.01"
-              value={solidThresh}
-              onChange={(e) => setSolidThresh(parseFloat(e.target.value))}
-              className="w-full accent-emerald-400"
-            />
-          </div>
-          <div className="space-y-1">
-            <div className="flex justify-between text-[11px] text-slate-300">
-              <span>Temperature</span>
-              <span className="tabular-nums">{temperature.toFixed(2)}</span>
-            </div>
-            <input
-              type="range" min="0.4" max="1.5" step="0.05"
-              value={temperature}
-              onChange={(e) => setTemperature(parseFloat(e.target.value))}
-              className="w-full accent-amber-400"
-            />
-          </div>
-        </div>
-      )}
-
-      {/* Toast */}
-      {toast && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 glass rounded-full px-4 py-1.5 text-xs text-emerald-200 shadow-lg z-40 whitespace-nowrap">
-          {toast}
-        </div>
-      )}
-
-      {/* Busy Indicator */}
-      {busy && (
-        <div className="fixed bottom-24 left-1/2 -translate-x-1/2 glass rounded-full px-4 py-1.5 text-xs text-amber-200 shadow-lg z-30">
-          Predicting chunk on Kaggle CPU...
-        </div>
-      )}
-
-      {/* Bottom Dock */}
-      <footer className="fixed bottom-3 left-3 right-3 flex justify-center z-20 pointer-events-none">
-        <div className="glass rounded-2xl p-1.5 flex items-center gap-1.5 pointer-events-auto shadow-xl overflow-x-auto max-w-full">
-          <button
-            type="button"
-            onClick={() => setToolMode("build")}
-            className={`px-3 py-2 rounded-xl text-xs whitespace-nowrap transition ${
-              toolMode === "build" ? "bg-emerald-500 text-slate-950 font-semibold" : "text-slate-300 hover:text-white"
-            }`}
-          >
-            AI Brush
-          </button>
-          <button
-            type="button"
-            onClick={() => setToolMode("erase")}
-            className={`px-3 py-2 rounded-xl text-xs whitespace-nowrap transition ${
-              toolMode === "erase" ? "bg-rose-500 text-white font-semibold" : "text-slate-300 hover:text-white"
-            }`}
-          >
-            Erase
-          </button>
-          <button
-            type="button"
-            onClick={handleSeedBase}
-            className="px-2.5 py-2 rounded-xl text-xs font-medium text-amber-300 hover:bg-amber-500/15 whitespace-nowrap"
-          >
-            Seed Base
-          </button>
-          <button
-            type="button"
-            disabled={!history.length}
             onClick={() => {
-              setChunks(history[history.length - 1]);
+              if (history.length === 0) return;
+              const prev = history[history.length - 1];
               setHistory((h) => h.slice(0, -1));
+              setBlocks(prev);
             }}
-            className="px-2.5 py-2 rounded-xl text-xs font-medium text-slate-300 hover:text-white disabled:opacity-35"
+            className="rounded-lg bg-slate-700 hover:bg-slate-600 px-2.5 py-1"
           >
             Undo
           </button>
           <button
-            type="button"
             onClick={() => {
-              if (!chunks.size) return;
-              setHistory((h) => [...h.slice(-24), cloneMap(chunks)]);
-              setChunks(new Map());
+              setHistory((h) => [...h, blocks]);
+              setBlocks(buildDemoHouse());
+              setStatus("Loaded showcase cottage");
             }}
-            className="px-2.5 py-2 rounded-xl text-xs font-medium text-rose-300 hover:bg-rose-500/15"
+            className="rounded-lg bg-emerald-600 hover:bg-emerald-500 px-2.5 py-1 font-medium"
+          >
+            Demo
+          </button>
+          <button
+            onClick={() => {
+              setHistory((h) => [...h, blocks]);
+              setBlocks([]);
+              setStatus("World cleared");
+            }}
+            className="rounded-lg bg-rose-600/90 hover:bg-rose-500 px-2.5 py-1"
           >
             Clear
           </button>
           <button
-            type="button"
-            onClick={handleExport}
-            className="px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 whitespace-nowrap"
+            onClick={exportMcFunction}
+            className="rounded-lg bg-sky-600 hover:bg-sky-500 px-2.5 py-1"
           >
-            Export .mcfunction
+            Export
           </button>
         </div>
-      </footer>
+
+        <div className="ml-auto rounded-xl bg-slate-900/75 backdrop-blur px-3 py-1.5 text-xs text-emerald-200 border border-white/10">
+          {loading ? "⏳ " : ""}{status} · {blocks.length} blocks
+        </div>
+      </div>
+
+      {/* Bottom Mobile-Friendly Role & Style Brush Dock */}
+      <div className="absolute bottom-3 left-3 right-3 flex flex-col items-center gap-2 pointer-events-none">
+        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1.5 rounded-2xl bg-slate-900/85 backdrop-blur px-3 py-2 shadow-xl border border-white/10">
+          {ROLES.map((r) => (
+            <button
+              key={r.id}
+              onClick={() => {
+                setBrushMode("build");
+                setRoleId(r.id);
+              }}
+              className={`rounded-xl px-2.5 py-1.5 text-xs font-medium transition ${
+                brushMode === "build" && roleId === r.id
+                  ? "bg-emerald-500 text-slate-950 shadow"
+                  : "bg-slate-800 text-slate-200 hover:bg-slate-700"
+              }`}
+            >
+              {r.icon} {r.label}
+            </button>
+          ))}
+          <button
+            onClick={() => setBrushMode(brushMode === "erase" ? "build" : "erase")}
+            className={`rounded-xl px-2.5 py-1.5 text-xs font-medium transition ${
+              brushMode === "erase"
+                ? "bg-rose-500 text-white shadow"
+                : "bg-slate-800 text-rose-300 hover:bg-slate-700"
+            }`}
+          >
+            🧹 Erase
+          </button>
+        </div>
+
+        <div className="pointer-events-auto flex flex-wrap items-center justify-center gap-1 rounded-xl bg-slate-900/75 backdrop-blur px-2.5 py-1.5 border border-white/10">
+          <span className="text-[10px] uppercase tracking-wider text-slate-400 mr-1">Style</span>
+          {STYLES.map((st) => (
+            <button
+              key={st.id}
+              onClick={() => setStyleId(st.id)}
+              className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                styleId === st.id
+                  ? "bg-amber-400 text-slate-950"
+                  : "bg-slate-800/90 text-slate-300 hover:bg-slate-700"
+              }`}
+            >
+              {st.label}
+            </button>
+          ))}
+        </div>
+      </div>
     </main>
   );
 }
