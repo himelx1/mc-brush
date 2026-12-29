@@ -275,13 +275,14 @@ export default function VoxelEditor({
         return;
       }
       downPos = { x: ev.clientX, y: ev.clientY };
+      (onPointerDown as unknown as { t?: number }).t = performance.now();
       moved = false;
       pinched = false;
     };
 
     const onPointerMove = (ev: PointerEvent) => {
       if (activePointers.size > 0) {
-        if (Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y) > 7) {
+        if (Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y) > 24) {
           moved = true;
           hoverBox.visible = false;
         }
@@ -303,12 +304,15 @@ export default function VoxelEditor({
     };
 
     const onPointerUp = (ev: PointerEvent) => {
+      const dist = Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y);
+      const dt = performance.now() - ((onPointerDown as unknown as { t?: number }).t ?? 0);
       activePointers.delete(ev.pointerId);
+      if (ev.isPrimary) activePointers.clear();
       if (pinched) {
         if (activePointers.size === 0) pinched = false;
         return;
       }
-      if (!moved && activePointers.size === 0) {
+      if (!moved && dist <= 24 && dt < 550) {
         const c = computeChunkFromEvent(ev);
         if (c) onClickRef.current(c[0], c[1], c[2]);
       }
