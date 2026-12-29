@@ -5,7 +5,12 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { parseBlockString } from "@/lib/blockParser";
 import { getBlockGeometry } from "@/lib/blockGeometry";
-import { createGrassGroundTexture, getBlockMaterial } from "@/lib/textures";
+import {
+  createGrassGroundTexture,
+  getBlockMaterial,
+  getLanternGlassTexture,
+  getLanternIronTexture,
+} from "@/lib/textures";
 
 export interface VoxelBlock {
   x: number;
@@ -22,7 +27,7 @@ export interface VoxelEditorProps {
 }
 
 const CHUNK = 8;
-const WORLD_SIZE = 720; // Massive seamless horizon so you never see land edges
+const WORLD_SIZE = 720;
 
 function createSkyDome(): THREE.Mesh {
   const geo = new THREE.SphereGeometry(460, 32, 20);
@@ -58,6 +63,49 @@ function createSkyDome(): THREE.Mesh {
   return new THREE.Mesh(geo, mat);
 }
 
+// Multi-part authentic Minecraft lantern (glowing amber body + dark iron cap + hanging chain)
+function createLanternMesh(hanging: boolean): THREE.Group {
+  const g = new THREE.Group();
+  const glowTex = getLanternGlassTexture();
+  const ironTex = getLanternIronTexture();
+
+  const bodyMat = new THREE.MeshStandardMaterial({
+    map: glowTex,
+    roughness: 0.4,
+    metalness: 0.2,
+    emissive: new THREE.Color("#f59e0b"),
+    emissiveMap: glowTex,
+    emissiveIntensity: 0.85,
+  });
+  const ironMat = new THREE.MeshStandardMaterial({
+    map: ironTex,
+    roughness: 0.65,
+    metalness: 0.6,
+  });
+
+  const yBase = hanging ? 0.05 : -0.22;
+
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.44, 0.38), bodyMat);
+  body.position.y = yBase;
+  g.add(body);
+
+  const cap = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.11, 0.26), ironMat);
+  cap.position.y = yBase + 0.27;
+  g.add(cap);
+
+  const rim = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.06, 0.42), ironMat);
+  rim.position.y = yBase - 0.22;
+  g.add(rim);
+
+  if (hanging) {
+    const chain = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.26, 0.08), ironMat);
+    chain.position.y = 0.42;
+    g.add(chain);
+  }
+
+  return g;
+}
+
 export default function VoxelEditor({
   blocks,
   brushMode,
@@ -90,9 +138,7 @@ export default function VoxelEditor({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color("#cbe8fa");
-    // Horizon fog matches sky dome so grass blends smoothly into infinity with zero visible edge
     scene.fog = new THREE.Fog("#d2ecfb", 85, 340);
-
     scene.add(createSkyDome());
 
     const camera = new THREE.PerspectiveCamera(
@@ -112,17 +158,24 @@ export default function VoxelEditor({
     renderer.toneMappingExposure = 1.04;
     el.appendChild(renderer.domElement);
 
-    // Wide smooth zoom in/out with generous camera distance
+    // Silky-smooth mobile & desktop camera controls
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
-    controls.dampingFactor = 0.07;
+    controls.dampingFactor = 0.085;
+    controls.rotateSpeed = 0.62;       // Gentle, consistent drag speed
+    controls.zoomSpeed = 0.78;         // Smooth pinch & wheel zoom
+    controls.panSpeed = 0.75;
+    controls.screenSpacePanning = true;
     controls.target.set(4, 3, 4);
-    controls.minDistance = 3.5;
-    controls.maxDistance = 190;
-    controls.maxPolarAngle = Math.PI / 2 - 0.035;
+    controls.minDistance = 4;
+    controls.maxDistance = 175;
+    controls.maxPolarAngle = Math.PI / 2 - 0.04;
+    controls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN,
+    };
     controls.update();
 
-    // Daylight hemisphere + crisp sunlight shadows
     const hemi = new THREE.HemisphereLight("#e5f4ff", "#4d6b30", 0.92);
     scene.add(hemi);
 
@@ -140,7 +193,6 @@ export default function VoxelEditor({
     sun.shadow.bias = -0.0007;
     scene.add(sun);
 
-    // Endless lush grass plane fading cleanly into horizon fog
     const groundTex = createGrassGroundTexture(WORLD_SIZE, () => {
       if (!readyFiredRef.current) {
         readyFiredRef.current = true;
@@ -169,7 +221,6 @@ export default function VoxelEditor({
     scene.add(lightGroup);
     lightGroupRef.current = lightGroup;
 
-    // Subtle 8x8x8 hover ghost brush
     const hoverGeo = new THREE.BoxGeometry(CHUNK, CHUNK, CHUNK);
     const hoverMat = new THREE.MeshBasicMaterial({
       color: "#10b981",
@@ -187,10 +238,13 @@ export default function VoxelEditor({
     scene.add(hoverBox);
     hoverBoxRef.current = hoverBox;
 
+    // Performance-friendly pointer handling: NO raycasting during drag or pinch-zoom!
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
+    const activePointers = new Set<number>();
     let downPos = { x: 0, y: 0 };
-    let targetChunk: [number, number, number] | null = null;
+    let moved = false;
+    let pinched = false;
 
     const computeChunkFromEvent = (ev: PointerEvent): [number, number, number] | null => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -198,7 +252,7 @@ export default function VoxelEditor({
       pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
 
-      const hits = raycaster.intersectObjects([ground, ...blockGroup.children], false);
+      const hits = raycaster.intersectObjects([ground, ...blockGroup.children], true);
       if (hits.length === 0) return null;
 
       const hit = hits[0];
@@ -213,9 +267,29 @@ export default function VoxelEditor({
       ];
     };
 
+    const onPointerDown = (ev: PointerEvent) => {
+      activePointers.add(ev.pointerId);
+      if (activePointers.size > 1) {
+        pinched = true;
+        hoverBox.visible = false;
+        return;
+      }
+      downPos = { x: ev.clientX, y: ev.clientY };
+      moved = false;
+      pinched = false;
+    };
+
     const onPointerMove = (ev: PointerEvent) => {
+      if (activePointers.size > 0) {
+        if (Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y) > 7) {
+          moved = true;
+          hoverBox.visible = false;
+        }
+        return; // Skip heavy raycasting while orbiting/pinching!
+      }
+      // Desktop hover only
+      if (ev.pointerType !== "mouse") return;
       const c = computeChunkFromEvent(ev);
-      targetChunk = c;
       if (!c) {
         hoverBox.visible = false;
         return;
@@ -228,20 +302,27 @@ export default function VoxelEditor({
       );
     };
 
-    const onPointerDown = (ev: PointerEvent) => {
-      downPos = { x: ev.clientX, y: ev.clientY };
-    };
-
     const onPointerUp = (ev: PointerEvent) => {
-      const dist = Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y);
-      if (dist > 6) return;
-      const c = computeChunkFromEvent(ev) ?? targetChunk;
-      if (c) onClickRef.current(c[0], c[1], c[2]);
+      activePointers.delete(ev.pointerId);
+      if (pinched) {
+        if (activePointers.size === 0) pinched = false;
+        return;
+      }
+      if (!moved && activePointers.size === 0) {
+        const c = computeChunkFromEvent(ev);
+        if (c) onClickRef.current(c[0], c[1], c[2]);
+      }
     };
 
-    renderer.domElement.addEventListener("pointermove", onPointerMove);
+    const onPointerCancel = (ev: PointerEvent) => {
+      activePointers.delete(ev.pointerId);
+      if (activePointers.size === 0) pinched = false;
+    };
+
     renderer.domElement.addEventListener("pointerdown", onPointerDown);
+    renderer.domElement.addEventListener("pointermove", onPointerMove);
     renderer.domElement.addEventListener("pointerup", onPointerUp);
+    renderer.domElement.addEventListener("pointercancel", onPointerCancel);
 
     const onResize = () => {
       if (!el) return;
@@ -251,7 +332,6 @@ export default function VoxelEditor({
     };
     window.addEventListener("resize", onResize);
 
-    // Fallback ready trigger so loading screen never stalls
     const fallbackTimer = window.setTimeout(() => {
       if (!readyFiredRef.current) {
         readyFiredRef.current = true;
@@ -271,16 +351,16 @@ export default function VoxelEditor({
       clearTimeout(fallbackTimer);
       cancelAnimationFrame(raf);
       window.removeEventListener("resize", onResize);
-      renderer.domElement.removeEventListener("pointermove", onPointerMove);
       renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+      renderer.domElement.removeEventListener("pointermove", onPointerMove);
       renderer.domElement.removeEventListener("pointerup", onPointerUp);
+      renderer.domElement.removeEventListener("pointercancel", onPointerCancel);
       controls.dispose();
       renderer.dispose();
       if (el.contains(renderer.domElement)) el.removeChild(renderer.domElement);
     };
   }, [onSceneReady]);
 
-  // Sync blocks and warm local point lights for lanterns/torches
   useEffect(() => {
     const group = blockGroupRef.current;
     const lights = lightGroupRef.current;
@@ -293,15 +373,21 @@ export default function VoxelEditor({
     for (const blk of blocks) {
       if (!blk.id || blk.id === "minecraft:air" || blk.id === "air") continue;
       const parsed = parseBlockString(blk.id);
-      const geo = getBlockGeometry(parsed);
-      const mat = getBlockMaterial(parsed);
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set(blk.x, blk.y, blk.z);
-      mesh.castShadow = !parsed.transparent && parsed.shape !== "lantern";
-      mesh.receiveShadow = true;
-      group.add(mesh);
 
-      // Real warm local glow around lanterns & torches (capped at 10 for mobile smoothness)
+      if (parsed.shape === "lantern") {
+        const lMesh = createLanternMesh(parsed.props.hanging === "true");
+        lMesh.position.set(blk.x, blk.y, blk.z);
+        group.add(lMesh);
+      } else {
+        const geo = getBlockGeometry(parsed);
+        const mat = getBlockMaterial(parsed);
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.position.set(blk.x, blk.y, blk.z);
+        mesh.castShadow = !parsed.transparent;
+        mesh.receiveShadow = true;
+        group.add(mesh);
+      }
+
       if ((parsed.shape === "lantern" || parsed.shape === "torch") && addedLights < 10) {
         const pt = new THREE.PointLight("#ffbe55", 5.5, 9, 1.8);
         pt.position.set(blk.x, blk.y, blk.z);

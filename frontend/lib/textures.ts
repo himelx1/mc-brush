@@ -32,7 +32,6 @@ function makeFallbackTexture(hex: string): THREE.CanvasTexture {
   return tex;
 }
 
-// Custom crisp pixel-art lantern face (iron frame + warm glowing amber glass pane)
 export function getLanternGlassTexture(): THREE.CanvasTexture {
   if (lanternGlassTex) return lanternGlassTex;
   const c = document.createElement("canvas");
@@ -40,14 +39,8 @@ export function getLanternGlassTexture(): THREE.CanvasTexture {
   c.height = 16;
   const ctx = c.getContext("2d")!;
 
-  // Dark iron outer frame
   ctx.fillStyle = "#2b2f36";
   ctx.fillRect(0, 0, 16, 16);
-  ctx.fillStyle = "#3c434d";
-  ctx.fillRect(1, 1, 14, 1);
-  ctx.fillRect(1, 14, 14, 1);
-
-  // Warm lantern amber glass glow inside frame
   ctx.fillStyle = "#d97706";
   ctx.fillRect(2, 2, 12, 12);
   ctx.fillStyle = "#f59e0b";
@@ -57,12 +50,12 @@ export function getLanternGlassTexture(): THREE.CanvasTexture {
   ctx.fillStyle = "#fef3c7";
   ctx.fillRect(6, 7, 4, 4);
 
-  // Vertical iron mullion bars
-  ctx.fillStyle = "#272b31";
-  ctx.fillRect(2, 2, 1, 12);
-  ctx.fillRect(13, 2, 1, 12);
-  ctx.fillRect(2, 2, 12, 1);
-  ctx.fillRect(2, 13, 12, 1);
+  // Crisp dark iron corner frame
+  ctx.fillStyle = "#252930";
+  ctx.fillRect(0, 0, 16, 2);
+  ctx.fillRect(0, 14, 16, 2);
+  ctx.fillRect(0, 0, 2, 16);
+  ctx.fillRect(14, 0, 2, 16);
 
   const tex = new THREE.CanvasTexture(c);
   tex.magFilter = THREE.NearestFilter;
@@ -78,9 +71,9 @@ export function getLanternIronTexture(): THREE.CanvasTexture {
   c.width = 16;
   c.height = 16;
   const ctx = c.getContext("2d")!;
-  ctx.fillStyle = "#2a2e35";
+  ctx.fillStyle = "#2b3038";
   ctx.fillRect(0, 0, 16, 16);
-  ctx.fillStyle = "#474f5c";
+  ctx.fillStyle = "#4b5563";
   ctx.fillRect(2, 2, 12, 12);
   ctx.fillStyle = "#1f2329";
   ctx.fillRect(5, 5, 6, 6);
@@ -133,25 +126,18 @@ export function getBlockMaterial(b: ParsedBlock): THREE.Material | THREE.Materia
 
   const isGlass = b.name.includes("glass");
   const isGrass = b.name === "grass_block";
-  const isLantern = b.shape === "lantern";
 
-  if (isLantern) {
+  // Single material for lantern (multi-material arrays require BufferGeometry groups)
+  if (b.shape === "lantern") {
     const glowTex = getLanternGlassTexture();
-    const ironTex = getLanternIronTexture();
-    const sideMat = new THREE.MeshStandardMaterial({
+    const mat = new THREE.MeshStandardMaterial({
       map: glowTex,
-      roughness: 0.45,
+      roughness: 0.4,
       metalness: 0.25,
       emissive: new THREE.Color("#f59e0b"),
       emissiveMap: glowTex,
-      emissiveIntensity: 0.85,
+      emissiveIntensity: 0.9,
     });
-    const capMat = new THREE.MeshStandardMaterial({
-      map: ironTex,
-      roughness: 0.65,
-      metalness: 0.6,
-    });
-    const mat = [sideMat, sideMat, capMat, capMat, sideMat, sideMat];
     materialCache.set(key, mat);
     return mat;
   }
